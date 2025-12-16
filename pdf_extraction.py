@@ -430,7 +430,6 @@ def process_pdf_slides(pdf_path: str) -> List[Dict]:
     """Process PDF and extract structured data from slides"""
     
     if not os.path.exists(pdf_path):
-        logger.error(f"File not found: {pdf_path}")
         return []
     
     try:
@@ -451,7 +450,6 @@ def process_pdf_slides(pdf_path: str) -> List[Dict]:
         return slides_data
     
     except Exception as e:
-        logger.error(f"Error processing PDF: {e}")
         return []
 
 def clean_text_content(text: str) -> str:
@@ -474,9 +472,7 @@ def clean_text_content(text: str) -> str:
 def save_analysis_to_file(slides_data: List[Dict], base_name: str = "analysis"):
     """Save analysis to detailed.txt file with points"""
     
-    if not slides_data:
-        logger.warning("No slides to save")
-        return
+  
     
     detailed_file = f"{base_name}_detailed.txt"
     with open(detailed_file, "w", encoding="utf-8") as f:
@@ -523,13 +519,11 @@ def save_analysis_to_file(slides_data: List[Dict], base_name: str = "analysis"):
         
         f.write(f"\nGRAND TOTAL POINTS: {grand_total_points}\n")
     
-    logger.info(f"Analysis saved to: {detailed_file}")
 
 if __name__ == "__main__":
     pdf_path = input("Enter PDF path: ").strip()
     
     if os.path.exists(pdf_path):
-        logger.info("Processing PDF...")
         slides_data = process_pdf_slides(pdf_path)
         
         if slides_data:
@@ -537,8 +531,3 @@ if __name__ == "__main__":
             save_analysis_to_file(slides_data, base_name)
             
             total_points = sum(slide['total_points'] for slide in slides_data)
-            logger.info(f"Processed {len(slides_data)} slides")
-        else:
-            logger.warning("No slides found in the PDF")
-    else:
-        logger.error("File not found")

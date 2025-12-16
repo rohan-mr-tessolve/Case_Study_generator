@@ -7,6 +7,7 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN
 import io
 
+
 # Ensure the correct path to template.pptx
 TEMPLATE_PATH = os.path.abspath("assets/template.pptx")
 
@@ -15,70 +16,63 @@ if not os.path.exists(TEMPLATE_PATH):
     raise FileNotFoundError(f"Template file not found at {TEMPLATE_PATH}")
 
 def get_all_shapes_recursive(shape_container):
-    """Recursively get all shapes including those inside groups"""
+    """Recursively get all shapes, sorted by their top and left positions."""
     from pptx.enum.shapes import MSO_SHAPE_TYPE
     shapes = []
     for shape in shape_container.shapes:
         shapes.append(shape)
-        # Check if it's a group shape
-        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-            if hasattr(shape, 'shapes'):
-                shapes.extend(get_all_shapes_recursive(shape))
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP and hasattr(shape, 'shapes'):
+            shapes.extend(get_all_shapes_recursive(shape))
+
+    # Sort shapes by their top position, then left position
+    shapes.sort(key=lambda s: (s.top, s.left))
     return shapes
 
+
 def extract_images_from_ppt(uploaded_file):
-    """Extract all images from PPT grouped by slide number, including grouped images and captions"""
+    """Extract all images from PPT grouped by slide number, including grouped images and captions."""
     prs = Presentation(uploaded_file)
     images_by_slide = {}
-    
+
     for slide_idx, slide in enumerate(prs.slides):
         slide_num = slide_idx + 1
         images_by_slide[slide_num] = []
-        
-        # Get all shapes including those in groups
         all_shapes = get_all_shapes_recursive(slide)
-        
-        for idx, shape in enumerate(all_shapes):
+
+        for shape in all_shapes:
             if shape.shape_type == 13:  # MSO_SHAPE_TYPE.PICTURE
                 try:
                     blob = shape.image.blob
-                    if blob and len(blob) > 100:  # Validate blob size
-                        # Try to find caption - look for nearby text boxes or shape name
+                    if blob and len(blob) > 100:
                         caption = ""
-                        
-                        # Method 1: Check if shape has a name that could be a caption
-                        if hasattr(shape, 'name') and shape.name and not shape.name.startswith('Picture'):
-                            caption = shape.name
-                        
-                        # Method 2: Look for text boxes near this image
-                        if not caption:
-                            try:
-                                shape_top = shape.top if hasattr(shape, 'top') else 0
-                                shape_left = shape.left if hasattr(shape, 'left') else 0
-                                shape_bottom = shape_top + (shape.height if hasattr(shape, 'height') else 0)
-                                
-                                for other_shape in all_shapes:
-                                    if other_shape != shape and hasattr(other_shape, 'text_frame'):
-                                        if other_shape.text_frame and hasattr(other_shape.text_frame, 'text'):
-                                            text = other_shape.text_frame.text.strip()
-                                            if text:
-                                                # Check if text box is below the image (potential caption)
-                                                other_top = other_shape.top if hasattr(other_shape, 'top') else 0
-                                                if abs(other_top - shape_bottom) < 200000:  # Within ~0.2 inches
-                                                    caption = text
-                                                    break
-                            except:
-                                pass
-                        
-                        
-                        if not caption:
-                            caption = ""
-                        
+                        # Find the closest text box below the image
+                        shape_bottom = shape.top + shape.height
+                        closest_text = None
+                        min_distance = float('inf')
+
+                        for other_shape in all_shapes:
+                            if (other_shape != shape and
+                                hasattr(other_shape, 'text_frame') and
+                                other_shape.text_frame.text.strip()):
+                                distance = other_shape.top - shape_bottom
+                                if 0 < distance < min_distance:
+                                    min_distance = distance
+                                    closest_text = other_shape.text_frame.text.strip()
+
+                        if closest_text:
+                            caption = closest_text
+
                         images_by_slide[slide_num].append({'blob': blob, 'caption': caption})
                 except Exception as e:
                     continue
-    
+
     return images_by_slide
+
+
+
+
+
+
 
 # Helper functions
 def clear_all_placeholders(slide):
@@ -307,8 +301,7 @@ def add_case_study_slides(prs, slide_layout, case_study):
             slide_width = Inches(13.333)
             slide_height = Inches(7.5)
             
-            # Image dimensions
-            image_height = Inches(2.2)  # Made higher
+            image_height = Inches(2.2)  
             image_width = Inches(6.0)
             
             # Calculate position for bottom placement (higher on slide)

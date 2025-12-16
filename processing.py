@@ -1,12 +1,9 @@
-#!/usr/bin/env python3
-"""
-PowerPoint Content and Image Extractor with Case Study Generation
-Combines image extraction, text analysis, and LLM-based case study creation
-"""
-
 from pptx import Presentation
 from pptx.util import Inches
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from docx import Document
+from docx.shared import Inches as DocxInches, Pt
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 import io
 import re
 import json
@@ -15,6 +12,7 @@ import logging
 import tempfile
 import os
 import sys
+import datetime
 from typing import List, Dict, Optional, Tuple, Any, Union
 from pathlib import Path
 
@@ -23,7 +21,6 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('ppt_processor.log'),
         logging.StreamHandler()
     ]
 )
@@ -33,22 +30,17 @@ logger = logging.getLogger(__name__)
 try:
     import aspose.slides as slides
     ASPOSE_AVAILABLE = True
-    logger.info("Aspose.Slides is available for PPT to PDF conversion")
 except ImportError:
     ASPOSE_AVAILABLE = False
-    logger.warning("Aspose.Slides not available. PPT to PDF conversion will be limited.")
 
 # Import your LLM functions
 try:
     from llm import invoke_model
     LLM_AVAILABLE = True
-    logger.info("LLM module is available")
 except ImportError:
     LLM_AVAILABLE = False
-    logger.warning("LLM module not available. Using fallback responses.")
     
     def invoke_model(prompt):
-        logger.warning("LLM module not available. Using fallback response.")
         return json.dumps({
             "project_name": "Fallback Project",
             "customer_name": "Confidential",
@@ -114,19 +106,17 @@ def extract_image_blob(shape):
     try:
         if hasattr(shape, "image") and shape.image is not None:
             if hasattr(shape.image, "blob") and shape.image.blob:
-                logger.debug("Method 1 (direct blob) succeeded")
                 return shape.image.blob
     except Exception as e:
-        logger.debug(f"Method 1 failed: {e}")
+        pass
     
     # Method 2: Try _blob attribute
     try:
         if hasattr(shape, "image") and shape.image is not None:
             if hasattr(shape.image, "_blob") and shape.image._blob:
-                logger.debug("Method 2 (_blob) succeeded")
                 return shape.image._blob
     except Exception as e:
-        logger.debug(f"Method 2 failed: {e}")
+        return e
     
     # Method 3: Try XML blip method with proper namespaces
     try:
@@ -1977,82 +1967,576 @@ def analyze_ppt(input_ppt: str) -> Dict[str, Any]:
         logger.error(f"Error analyzing PPT: {e}")
         return {'success': False, 'error': str(e)}
 
-def save_images_to_folder(input_ppt: str, output_folder: str) -> Dict[str, Any]:
+# ============================================================================
+# IMAGE AND TITLE EXTRACTION FUNCTIONS
+# ============================================================================
+
+def calculate_distance(shape1, shape2):
     """
-    Extract and save images from PPT to a folder as individual image files
-    Uses simplified approach from new.py for better reliability.
+    Calculate distance between two shapes.
+    """
+    center_x1 = shape1.left + shape1.width / 2
+    center_y1 = shape1.top + shape1.height / 2
+    center_x2 = shape2.left + shape2.width / 2
+    center_y2 = shape2.top + shape2.height / 2
+    
+    distance = ((center_x1 - center_x2) ** 2 + (center_y1 - center_y2) ** 2) ** 0.5
+    return distance
+
+def is_image_title(text: str) -> bool:
+    """
+    Check if text could be a title for an image.
+    """
+    if not text:
+        return False
+    
+    text = text.strip()
+    
+    # Remove any leading/trailing whitespace
+    text = text.strip()
+    
+    # Exclude text that's clearly not a title
+    not_title_patterns = [
+        r'^[\s•\-\*►▪○●◆■\u2022\u2023\u2043]+',  # Starts with bullet
+        r'^\d+[\.\)]\s*',  # Starts with number (list item)
+        r'^[a-z][\.\)]\s*',  # Starts with lowercase letter (list item)
+    ]
+    
+    for pattern in not_title_patterns:
+        if re.match(pattern, text, re.IGNORECASE):
+            return False
+    
+    # Titles are usually not too long
+    word_count = len(text.split())
+    if word_count > 12 or len(text) > 120:
+        return False
+    
+    # Titles don't usually end with certain punctuation
+    if text.endswith(('.', ',', ';')):
+        return False
+    
+    # Check for common title indicators
+    title_indicators = [
+        'figure', 'fig.', 'image', 'diagram', 'chart', 'graph',
+        'architecture', 'overview', 'flow', 'process', 'timeline',
+        'results', 'performance', 'comparison', 'analysis',
+        'block diagram', 'schematic', 'layout', 'design',
+        'implementation', 'verification', 'testing', 'validation'
+    ]
+    
+    text_lower = text.lower()
+    
+    # Check if text starts with or contains a title indicator
+    for indicator in title_indicators:
+        if text_lower.startswith(indicator) or f"{indicator}:" in text_lower:
+            return True
+    
+    # Check for colon (often used in titles)
+    if ':' in text and text.count(':') == 1:
+        # Make sure it's not a URL or time
+        if not re.search(r'https?://', text) and not re.search(r'\d{1,2}:\d{2}', text):
+            return True
+    
+    # Check if text looks like a heading
+    if len(text) >= 4 and len(text) <= 80:
+        # Check if it starts with uppercase
+        if text[0].isupper():
+            # Count uppercase words (excluding short words like "and", "the", etc.)
+            words = text.split()
+            short_words = {'a', 'an', 'the', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by'}
+            uppercase_count = sum(1 for word in words if word and word[0].isupper() and word.lower() not in short_words)
+            
+            if uppercase_count >= max(1, len(words) * 0.3):
+                return True
+    
+    return False
+
+def find_image_title(image_shape, shapes, slide_title):
+    """
+    Find the title associated with an image shape.
+    """
+    # First, check if the slide title itself might be the image title
+    if slide_title and is_image_title(slide_title):
+        # Check if image is in the main content area (not too close to top)
+        if image_shape.top > Inches(1.0):
+            return slide_title
+    
+    # Check other text shapes that could be titles
+    best_title = None
+    best_distance = float('inf')
+    
+    for shape in shapes:
+        if (shape.shape_type != 13 and  # Not an image
+            hasattr(shape, 'text') and
+            shape.text.strip()):
+            
+            text_content = shape.text.strip()
+            
+            # Check if this text could be a title
+            if is_image_title(text_content):
+                distance = calculate_distance(image_shape, shape)
+                
+                # Prefer titles that are above or to the left of the image
+                is_above = shape.top + shape.height < image_shape.top
+                is_left = shape.left + shape.width < image_shape.left
+                
+                # Adjust distance based on position
+                position_bonus = 0
+                if is_above:
+                    position_bonus -= Inches(0.5)  # Prefer titles above
+                if is_left:
+                    position_bonus -= Inches(0.3)  # Prefer titles to the left
+                
+                adjusted_distance = distance + position_bonus
+                
+                if adjusted_distance < best_distance and adjusted_distance < Inches(3):
+                    best_distance = adjusted_distance
+                    best_title = text_content
+    
+    return best_title
+
+def clean_title_for_filename(title: str) -> str:
+    """
+    Clean title text to make it safe for filenames.
+    """
+    if not title:
+        return ""
+    
+    # Remove special characters
+    cleaned = re.sub(r'[^\w\s-]', '', title)
+    # Replace spaces with underscores
+    cleaned = re.sub(r'\s+', '_', cleaned)
+    # Remove multiple underscores
+    cleaned = re.sub(r'_+', '_', cleaned)
+    # Remove leading/trailing underscores
+    cleaned = cleaned.strip('_')
+    # Limit length
+    if len(cleaned) > 50:
+        cleaned = cleaned[:50]
+    
+    return cleaned
+
+def determine_image_format(image_blob: bytes) -> str:
+    """
+    Determine image format from magic bytes.
+    """
+    if len(image_blob) >= 8:
+        if image_blob[:3] == b'\xff\xd8\xff':
+            return '.jpg'
+        elif image_blob[:8] == b'\x89PNG\r\n\x1a\n':
+            return '.png'
+        elif image_blob[:6] in (b'GIF87a', b'GIF89a'):
+            return '.gif'
+        elif image_blob[:4] == b'RIFF' and image_blob[8:12] == b'WEBP':
+            return '.webp'
+        elif image_blob[:2] == b'BM':
+            return '.bmp'
+        elif image_blob[:4] in (b'II*\x00', b'MM\x00*'):
+            return '.tiff'
+        elif image_blob[:4] == b'\x00\x00\x01\x00':
+            return '.ico'
+    
+    return '.png'  # Default to PNG
+
+def extract_images_with_titles_to_doc(input_ppt: str, output_doc: str) -> Dict[str, Any]:
+    """
+    Extract images with their titles and save to a Word document.
+    
+    Args:
+        input_ppt: Path to input PowerPoint file
+        output_doc: Path to output Word document (.docx)
+    
+    Returns:
+        Dict with processing results and image metadata
     """
     try:
-        if not os.path.exists(output_folder):
-            os.makedirs(output_folder)
+        # Create a new Word document
+        doc = Document()
+        
+        # Add a title to the document
+        title = doc.add_heading('PowerPoint Image Extractor', 0)
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        
+        # Add subtitle with filename
+        subtitle = doc.add_paragraph(f'Extracted from: {os.path.basename(input_ppt)}')
+        subtitle.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        
+        doc.add_paragraph()  # Add empty paragraph
         
         prs = Presentation(input_ppt)
         total_images = 0
-        saved_images = 0
+        extracted_images = 0
         failed_images = 0
         image_counter = 0
+        image_metadata = {}  # Store image metadata for retrieval
         
         for slide_idx, slide in enumerate(prs.slides):
-            # Process images directly from slide.shapes (simpler approach)
-            for shape in slide.shapes:
+            # Check if this slide has any images
+            has_images = any(shape.shape_type == 13 for shape in slide.shapes)
+            if not has_images:
+                continue
+            
+            # Add slide header
+            slide_header = doc.add_heading(f'Slide {slide_idx + 1}', 1)
+            
+            # Get slide title if it exists
+            slide_title = ""
+            if slide.shapes.title and slide.shapes.title.text:
+                slide_title = slide.shapes.title.text.strip()
+                if slide_title:
+                    doc.add_paragraph(f'Slide Title: {slide_title}')
+            
+            doc.add_paragraph()  # Add empty paragraph
+            
+            shapes = slide.shapes
+            slide_image_counter = 0
+            
+            for shape in shapes:
                 if shape.shape_type == 13:  # Picture shape
                     total_images += 1
                     image_counter += 1
                     
+                    # Find associated title for this image
+                    image_title = find_image_title(shape, shapes, slide_title)
+                    
+                    if not image_title:
+                        logger.debug(f"Skipping image on slide {slide_idx+1} - no title found")
+                        failed_images += 1
+                        continue
+                    
                     try:
-                        # Direct blob access (simpler method from new.py)
-                        image_blob = shape.image.blob
+                        # Extract image blob
+                        image_blob = extract_image_blob(shape)
                         
-                        if image_blob:
-                            # Try to determine image format from magic bytes
-                            if len(image_blob) >= 8:
-                                if image_blob[:3] == b'\xff\xd8\xff':
-                                    ext = '.jpg'
-                                elif image_blob[:8] == b'\x89PNG\r\n\x1a\n':
-                                    ext = '.png'
-                                elif image_blob[:6] in (b'GIF87a', b'GIF89a'):
-                                    ext = '.gif'
-                                elif image_blob[:4] == b'RIFF' and image_blob[8:12] == b'WEBP':
-                                    ext = '.webp'
-                                elif image_blob[:2] == b'BM':
-                                    ext = '.bmp'
-                                elif image_blob[:4] in (b'II*\x00', b'MM\x00*'):
-                                    ext = '.tiff'
-                                else:
-                                    ext = '.png'  # Default to PNG
-                            else:
-                                ext = '.png'
+                        if image_blob and isinstance(image_blob, bytes) and len(image_blob) > 100:
+                            # Save image to temporary file
+                            with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as temp_img:
+                                temp_img.write(image_blob)
+                                temp_img_path = temp_img.name
                             
-                            # Save image
-                            image_name = f"slide_{slide_idx+1}_img_{image_counter}{ext}"
-                            image_path = os.path.join(output_folder, image_name)
+                            # Add title to document
+                            title_para = doc.add_paragraph()
+                            title_run = title_para.add_run(f"{image_counter}. {image_title}")
+                            title_run.bold = True
+                            title_run.font.size = Pt(12)
                             
-                            with open(image_path, 'wb') as f:
-                                f.write(image_blob)
+                            # Add image to document
+                            try:
+                                # Try to add image with reasonable size
+                                doc.add_picture(temp_img_path, width=DocxInches(5))
+                                
+                                # Center the image
+                                last_paragraph = doc.paragraphs[-1]
+                                last_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                                
+                                # Add image caption
+                                caption = doc.add_paragraph(f"Slide {slide_idx + 1}, Image {slide_image_counter + 1}")
+                                caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                                caption.style.font.size = Pt(10)
+                                
+                            except Exception as img_error:
+                                logger.warning(f"Could not add image to document: {img_error}")
+                                doc.add_paragraph(f"[Image could not be displayed: {image_title}]")
                             
-                            saved_images += 1
-                            logger.info(f"Saved image: {image_name} ({len(image_blob)} bytes)")
+                            # Store metadata for retrieval
+                            image_key = f"slide_{slide_idx+1}_img_{slide_image_counter+1}"
+                            image_metadata[image_key] = {
+                                'title': image_title,
+                                'slide_number': slide_idx + 1,
+                                'image_number': slide_image_counter + 1,
+                                'temp_path': temp_img_path,
+                                'blob_size': len(image_blob),
+                                'full_title': f"{image_counter}. {image_title}"
+                            }
+                            
+                            doc.add_paragraph()  # Add empty paragraph between images
+                            slide_image_counter += 1
+                            extracted_images += 1
+                            
+                            logger.info(f"Extracted image: {image_title[:50]}...")
+                            
                         else:
                             failed_images += 1
-                            logger.warning(f"No blob data for image on slide {slide_idx+1}")
+                            logger.warning(f"No valid blob data for titled image on slide {slide_idx+1}")
                             
                     except Exception as e:
                         failed_images += 1
-                        logger.error(f"Failed to extract/save image from slide {slide_idx+1}: {e}")
+                        logger.error(f"Failed to extract image from slide {slide_idx+1}: {e}")
+            
+            # Add page break between slides (except after last slide)
+            if slide_idx < len(prs.slides) - 1 and slide_image_counter > 0:
+                doc.add_page_break()
+        
+        # Save the document
+        doc.save(output_doc)
+        
+        # Clean up temporary files after document is saved
+        for metadata in image_metadata.values():
+            if 'temp_path' in metadata and os.path.exists(metadata['temp_path']):
+                try:
+                    os.unlink(metadata['temp_path'])
+                except:
+                    pass
         
         return {
             'success': True,
             'input_file': input_ppt,
-            'output_folder': output_folder,
+            'output_doc': output_doc,
             'total_images_found': total_images,
-            'images_saved': saved_images,
+            'images_with_titles_extracted': extracted_images,
             'images_failed': failed_images,
-            'extraction_rate': f"{saved_images/max(total_images, 1)*100:.1f}%",
-            'message': f"Saved {saved_images}/{total_images} images to {output_folder}"
+            'extraction_rate': f"{extracted_images/max(total_images, 1)*100:.1f}%",
+            'image_metadata': image_metadata,
+            'message': f"Extracted {extracted_images} images with titles to {output_doc}"
         }
         
     except Exception as e:
-        logger.error(f"Error saving images to folder: {e}")
+        logger.error(f"Error extracting images to document: {e}")
+        return {
+            'success': False,
+            'error': str(e),
+            'input_file': input_ppt
+        }
+
+def get_image_by_title(input_ppt: str, search_title: str, output_path: str = None) -> Dict[str, Any]:
+    """
+    Extract a specific image based on its title.
+    
+    Args:
+        input_ppt: Path to input PowerPoint file
+        search_title: Title or partial title to search for
+        output_path: Path to save the extracted image (optional)
+    
+    Returns:
+        Dict with image data and metadata
+    """
+    try:
+        prs = Presentation(input_ppt)
+        found_images = []
+        
+        search_lower = search_title.lower()
+        
+        for slide_idx, slide in enumerate(prs.slides):
+            slide_title = ""
+            if slide.shapes.title and slide.shapes.title.text:
+                slide_title = slide.shapes.title.text.strip()
+            
+            shapes = slide.shapes
+            
+            for shape in shapes:
+                if shape.shape_type == 13:  # Picture shape
+                    # Find title for this image
+                    image_title = find_image_title(shape, shapes, slide_title)
+                    
+                    if image_title and search_lower in image_title.lower():
+                        try:
+                            # Extract image blob
+                            image_blob = extract_image_blob(shape)
+                            
+                            if image_blob and isinstance(image_blob, bytes) and len(image_blob) > 100:
+                                # Save to file if output_path is provided
+                                if output_path:
+                                    # Determine file extension
+                                    ext = determine_image_format(image_blob)
+                                    if not output_path.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp')):
+                                        output_path = output_path + ext
+                                    
+                                    with open(output_path, 'wb') as f:
+                                        f.write(image_blob)
+                                
+                                found_images.append({
+                                    'slide_number': slide_idx + 1,
+                                    'title': image_title,
+                                    'blob': image_blob if not output_path else None,  # Don't include blob if saved to file
+                                    'blob_size': len(image_blob),
+                                    'output_path': output_path if output_path else None,
+                                    'position': {
+                                        'left': shape.left,
+                                        'top': shape.top,
+                                        'width': shape.width,
+                                        'height': shape.height
+                                    }
+                                })
+                                
+                                logger.info(f"Found image: '{image_title}' on slide {slide_idx + 1}")
+                                
+                        except Exception as e:
+                            logger.error(f"Failed to extract image: {e}")
+        
+        if found_images:
+            result = {
+                'success': True,
+                'search_title': search_title,
+                'found_count': len(found_images),
+                'images': found_images
+            }
+            
+            if len(found_images) == 1 and output_path:
+                result['message'] = f"Image saved to {output_path}"
+            elif len(found_images) > 1:
+                result['message'] = f"Found {len(found_images)} images. Multiple images found with similar title."
+            else:
+                result['message'] = f"Found {len(found_images)} image(s)"
+            
+            return result
+        else:
+            return {
+                'success': False,
+                'search_title': search_title,
+                'found_count': 0,
+                'message': f"No images found with title containing '{search_title}'"
+            }
+            
+    except Exception as e:
+        logger.error(f"Error searching for image by title: {e}")
+        return {
+            'success': False,
+            'error': str(e),
+            'search_title': search_title
+        }
+
+def extract_all_images_with_titles(input_ppt: str, output_dir: str = None) -> Dict[str, Any]:
+    """
+    Extract all images with titles and save them as individual files.
+    
+    Args:
+        input_ppt: Path to input PowerPoint file
+        output_dir: Directory to save images (default: same directory as PPT)
+    
+    Returns:
+        Dict with processing results and list of extracted images
+    """
+    try:
+        if output_dir is None:
+            output_dir = os.path.dirname(input_ppt)
+        
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+        
+        prs = Presentation(input_ppt)
+        total_images = 0
+        extracted_images = 0
+        failed_images = 0
+        extracted_list = []
+        
+        base_name = os.path.splitext(os.path.basename(input_ppt))[0]
+        
+        for slide_idx, slide in enumerate(prs.slides):
+            slide_title = ""
+            if slide.shapes.title and slide.shapes.title.text:
+                slide_title = slide.shapes.title.text.strip()
+            
+            shapes = slide.shapes
+            slide_image_counter = 0
+            
+            for shape in shapes:
+                if shape.shape_type == 13:  # Picture shape
+                    total_images += 1
+                    
+                    # Find title for this image
+                    image_title = find_image_title(shape, shapes, slide_title)
+                    
+                    if not image_title:
+                        failed_images += 1
+                        continue
+                    
+                    try:
+                        # Extract image blob
+                        image_blob = extract_image_blob(shape)
+                        
+                        if image_blob and isinstance(image_blob, bytes) and len(image_blob) > 100:
+                            # Clean title for filename
+                            clean_title = clean_title_for_filename(image_title)
+                            
+                            # Generate filename
+                            if clean_title:
+                                filename = f"{base_name}_slide{slide_idx+1}_{clean_title}"
+                            else:
+                                filename = f"{base_name}_slide{slide_idx+1}_img{slide_image_counter+1}"
+                            
+                            # Ensure filename is not too long
+                            if len(filename) > 100:
+                                filename = filename[:100]
+                            
+                            # Determine image format and add extension
+                            ext = determine_image_format(image_blob)
+                            filename += ext
+                            
+                            # Ensure unique filename
+                            counter = 1
+                            original_filename = filename
+                            while os.path.exists(os.path.join(output_dir, filename)):
+                                name_without_ext = os.path.splitext(original_filename)[0]
+                                ext = os.path.splitext(original_filename)[1]
+                                filename = f"{name_without_ext}_{counter}{ext}"
+                                counter += 1
+                            
+                            filepath = os.path.join(output_dir, filename)
+                            
+                            # Save image
+                            with open(filepath, 'wb') as f:
+                                f.write(image_blob)
+                            
+                            extracted_images += 1
+                            slide_image_counter += 1
+                            
+                            extracted_list.append({
+                                'filename': filename,
+                                'filepath': filepath,
+                                'title': image_title,
+                                'slide_number': slide_idx + 1,
+                                'image_number': slide_image_counter,
+                                'size_bytes': len(image_blob),
+                                'size_kb': len(image_blob) / 1024
+                            })
+                            
+                            logger.info(f"Saved image: {filename}")
+                            
+                        else:
+                            failed_images += 1
+                            logger.warning(f"No valid blob data for titled image on slide {slide_idx+1}")
+                            
+                    except Exception as e:
+                        failed_images += 1
+                        logger.error(f"Failed to extract image from slide {slide_idx+1}: {e}")
+        
+        # Generate a summary text file
+        summary_path = os.path.join(output_dir, f"{base_name}_image_summary.txt")
+        with open(summary_path, 'w', encoding='utf-8') as f:
+            f.write(f"Image Extraction Summary\n")
+            f.write(f"=======================\n")
+            f.write(f"Source PPT: {input_ppt}\n")
+            f.write(f"Extraction Date: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"\n")
+            f.write(f"Statistics:\n")
+            f.write(f"  Total images found: {total_images}\n")
+            f.write(f"  Images with titles extracted: {extracted_images}\n")
+            f.write(f"  Images failed: {failed_images}\n")
+            f.write(f"  Extraction rate: {extracted_images/max(total_images, 1)*100:.1f}%\n")
+            f.write(f"\n")
+            f.write(f"Extracted Images:\n")
+            f.write(f"================\n")
+            for i, img in enumerate(extracted_list, 1):
+                f.write(f"\n{i}. {img['filename']}\n")
+                f.write(f"   Title: {img['title']}\n")
+                f.write(f"   Slide: {img['slide_number']}\n")
+                f.write(f"   Size: {img['size_kb']:.1f} KB\n")
+        
+        return {
+            'success': True,
+            'input_file': input_ppt,
+            'output_dir': output_dir,
+            'total_images_found': total_images,
+            'extracted_images': extracted_images,
+            'failed_images': failed_images,
+            'extraction_rate': f"{extracted_images/max(total_images, 1)*100:.1f}%",
+            'extracted_list': extracted_list,
+            'summary_file': summary_path,
+            'message': f"Extracted {extracted_images} images with titles to {output_dir}"
+        }
+        
+    except Exception as e:
+        logger.error(f"Error extracting all images: {e}")
         return {
             'success': False,
             'error': str(e),

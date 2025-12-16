@@ -3,10 +3,48 @@ import io
 import logging
 from processing import extract_text_from_ppt, identify_projects, generate_case_study_for_project
 from ppt_utils import create_case_study_ppt, extract_images_from_ppt
-
+from PIL import Image
 logger = logging.getLogger(__name__)
 
 def main():
+
+    st.set_page_config(
+        page_title="Case Study Generator",
+        layout="centered",
+        page_icon="logo.png"
+    )
+    from PIL import Image
+
+    st.set_page_config(layout="centered")
+
+    image = Image.open("logo.png")
+    resized_image = image.resize((280, 80))
+
+    col1, col2, col3 = st.columns([1, 1, 1])
+
+    # Place the image display function inside the middle column
+    with col2:
+        st.image(
+            resized_image,
+            width="stretch"
+        )
+    with st.expander("Description about the Tool"):
+        st.write(
+        """
+        The **Case Study Generator Tool** is a Streamlit application designed to transform existing Tessolve-style **IC Design Services PowerPoint presentations** into structured case studies.
+
+        Key features include:
+        * **Content Extraction:** Extracts text and images from uploaded PPT files.
+        * **Project Grouping:** Identifies and groups related project details.
+        * **AI-Powered Generation:** Generates detailed case studies using Artificial Intelligence.
+        * **Structured Output:** Produces a new PowerPoint presentation containing the generated case studies.
+        
+        The app streamlines content transformation, enhances efficiency for IC design services, and provides a user-friendly interface for:
+        * Uploading a source PPT.
+        * Viewing identified projects.
+        * Downloading the final case study PPT.
+        """
+    )
     st.title("PPT to Case Study Converter")
     st.write("Upload a Tessolve-style IC Design Services PowerPoint to convert it to multiple case studies.")
     
@@ -20,6 +58,7 @@ def main():
         
         # Extract images from PPT
         with st.spinner("Extracting images from PowerPoint..."):
+            uploaded_file.seek(0)  # Reset file pointer
             uploaded_file.seek(0)  # Reset file pointer
             images_by_slide = extract_images_from_ppt(uploaded_file)
         
@@ -49,6 +88,10 @@ def main():
             # Convert to list
             projects_list = list(projects.items())
             
+            # Skip ONLY project 0 (case study 0 - usually title slide)
+            # Start output from project 1 (case study 1) onwards
+            projects_to_process = projects_list[1:] if len(projects_list) > 1 else []
+            
             # Collect ALL valid images from all slides first
             all_images = []
             for slide_num in sorted(images_by_slide.keys()):
@@ -58,13 +101,11 @@ def main():
                             img_blob = img_data.get('blob')
                             if img_blob and len(img_blob) > 100:
                                 all_images.append(img_data)
-                                logger.info(f"Collected image from slide {slide_num} (caption: {img_data.get('caption', 'N/A')})")
                         else:
                             if img_data and len(img_data) > 100:
                                 all_images.append({'blob': img_data, 'caption': 'Figure: Project Image'})
-                                logger.info(f"Collected image from slide {slide_num}")
             
-            logger.info(f"Total images collected: {len(all_images)}")
+
             
             # Skip ONLY project 0 (case study 0 - usually title slide)
             # Start output from project 1 (case study 1) onwards
@@ -78,12 +119,9 @@ def main():
                 # Assign the i-th image to the i-th case study
                 if i < len(all_images):
                     case_study['images'] = [all_images[i]]
-                    logger.info(f"Assigned image {i} to case study {i+1}: {project_name}")
-                else:
-                    logger.info(f"No image available for case study {i+1}: {project_name}")
+                    
                 
                 img_count = len(case_study.get('images', []))
-                logger.info(f"Project '{project_name}' - Images: {img_count}")
                 
                 case_studies.append(case_study)
                 progress_bar.progress((i + 1) / len(projects_to_process))
